@@ -7,6 +7,7 @@
 
 
 import copy
+import datetime
 import os
 import random
 
@@ -86,6 +87,53 @@ class WandbManager:
             self._wandb.run.summary[k] = v.item()
 
 
+def _format_value(v):
+    if hasattr(v, "item"):
+        try:
+            v = v.item()
+        except (AttributeError, ValueError):
+            pass
+    if isinstance(v, float):
+        return f"{v:.4f}"
+    return str(v)
+
+
+class PrintManager:
+    """Terminal + file logger with the same interface as WandbManager,
+    so training.py call sites need no changes."""
+
+    def __init__(self):
+        self._file = None
+
+    def setup(self, args, configs, **kwargs):
+        if not isinstance(args, dict):
+            args = args.__dict__
+        log_path = os.path.join(configs["output_path"], "metrics.log")
+        self._file = open(log_path, "a", buffering=1)  # line-buffered
+        header = f"\n===== experiment: {args.get('experiment_id', 'test')} " \
+                 f"started at {datetime.datetime.now()} ====="
+        print(header)
+        self._file.write(header + "\n")
+
+    def log(self, logs, head=None):
+        if head is not None:
+            logs = {f"{head}/{key}": logs[key] for key in logs}
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = " | ".join(f"{k}: {_format_value(v)}" for k, v in logs.items())
+        print(f"[{ts}] {line}")
+        if self._file is not None:
+            self._file.write(f"[{ts}] {line}\n")
+
+    def finish(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def summarize(self, outputs):
+        # keep interface parity with WandbManager; not used by training.py
+        pass
+
+
 def setup_logging(config):
     dict_config = dict(config)
     logger_conf = dict_config["logging"]
@@ -101,6 +149,12 @@ def setup_logging(config):
             configs=config,
         )
         # writer.setup({ **logger_conf, **model_config, 'experiment_id': dict_config['experiment_id'], 'seed': dict_config['seed'] }, configs=config)
+    elif logger_conf["writer"] in ("console", "print"):
+        writer = PrintManager()
+        writer.setup(
+            {**logger_conf, "experiment_id": dict_config["experiment_id"]},
+            configs=config,
+        )
     else:
         raise NotImplementedError("Specified writer not recognized!")
     return writer

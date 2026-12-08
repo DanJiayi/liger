@@ -41,7 +41,12 @@ The structure of this repository is as follows
     └── run.py                     # Main entry point for training
 
 ### Experiment
-To modify logging options, please edit the configuration file at [`configs/logging/wandb.yaml`](configs/logging/wandb.yaml). You can adjust settings such as the project name and logging behavior there.
+Logging options live under `configs/logging/`. Two writers are available:
+
+- `configs/logging/console.yaml` (default): metrics are printed to the terminal and appended to `<output_path>/metrics.log`, no external service needed.
+- `configs/logging/wandb.yaml`: metrics are sent to Weights & Biases.
+
+Switch with `logging=wandb` / `logging=console` on the command line, or edit `defaults` in [`configs/main.yaml`](configs/main.yaml).
 
 For reproducing our method, refer to the provided scripts:
 - [`scripts/ours.sh`](scripts/ours.sh): Main script for our method.
@@ -55,7 +60,7 @@ When launching an experiment, the code will automatically:
 
 
 #### Evaluation Metric Logging
-The evaluation results are logged in Weights & Biases (wandb) by default. Each metric is named using the following pattern: `{retrieval_method}_{in/cold}_{val/test}/{Recall|NDCG}@k`:
+The evaluation results are logged to the terminal and to `<output_path>/metrics.log` by default (switch to `logging=wandb` to use Weights & Biases instead). Each metric is named using the following pattern: `{retrieval_method}_{in/cold}_{val/test}/{Recall|NDCG}@k`:
 * `{retrieval_method}`: Type of retrieval method used. 
     * `genret`: Generative retrieval.
     * `dense`: Dense retrieval.

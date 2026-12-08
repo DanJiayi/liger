@@ -1,0 +1,2 @@
+writer: console  # option: console (print to terminal + metrics.log), wandb
+project: liger
