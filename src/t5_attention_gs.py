@@ -52,7 +52,7 @@ class T5AttentionGS(T5Attention):
     """``T5Attention`` + per-crowd MLoRA + shared global user K/V."""
 
     def __init__(self, config, has_relative_attention_bias=False, gs_config=None,
-                 is_cross_attention=False):
+                 is_cross_attention=False, use_mlora=None):
         extra = {}
         if "is_cross_attention" in _T5ATTN_INIT_PARAMS:
             extra["is_cross_attention"] = is_cross_attention
@@ -62,10 +62,16 @@ class T5AttentionGS(T5Attention):
             **extra,
         )
         cfg = dict(gs_config or {})
-        self.use_mlora = _as_bool(cfg.get("use_mlora", True))
+        # `use_mlora` can be overridden per-module by the installer (e.g. to
+        # limit adapters to decoder self-attention only).  When not overridden
+        # the global config value is used as the default.
+        if use_mlora is None:
+            self.use_mlora = _as_bool(cfg.get("use_mlora", True))
+        else:
+            self.use_mlora = bool(use_mlora)
         self.num_crowds = _as_int(cfg.get("num_crowds"), 32)
-        self.adapter_rank = _as_int(cfg.get("adapter_rank"), 8)
-        self.adapter_alpha = _as_float(cfg.get("adapter_alpha"), 16.0)
+        self.adapter_rank = _as_int(cfg.get("adapter_rank"), 4)
+        self.adapter_alpha = _as_float(cfg.get("adapter_alpha"), 8.0)
         # effective scale alpha / rank, exactly as in MLoRA/SCRec
         self.adapter_scale = self.adapter_alpha / float(max(self.adapter_rank, 1))
 
@@ -368,12 +374,13 @@ class T5AttentionGS(T5Attention):
     # construction from an existing attention module
     # ------------------------------------------------------------------
     @classmethod
-    def from_attention(cls, attention, config, gs_config):
+    def from_attention(cls, attention, config, gs_config, use_mlora=None):
         new = cls(
             config,
             has_relative_attention_bias=attention.has_relative_attention_bias,
             gs_config=gs_config,
             is_cross_attention=bool(getattr(attention, "is_cross_attention", False)),
+            use_mlora=use_mlora,
         )
         # `T5ForConditionalGeneration` builds the encoder and the decoder from
         # *deep copies* of the top-level config (is_decoder flipped), and
@@ -407,7 +414,17 @@ def install_group_signal_attention(model, gs_module, gs_config):
     Cross-attention modules (``EncDecAttention``) are left untouched: they
     never carry population signals, and replacing them would add dead
     parameters without changing a single number.
+
+    When ``group_signals.mlora_decoder_only=True`` (the new default) the LoRA
+    adapters are created only for decoder self-attention modules; encoder
+    self-attention modules are still replaced (for the global K/V path) but
+    keep ``use_mlora=False``.
     """
+    # Whether MLoRA adapters are limited to the decoder.
+    mlora_decoder_only = _as_bool(
+        (dict(gs_config) if gs_config is not None else {}).get("mlora_decoder_only", False)
+    )
+
     targets = []
     for name, module in model.named_modules():
         if not isinstance(module, T5Attention) or isinstance(module, T5AttentionGS):
@@ -423,7 +440,14 @@ def install_group_signal_attention(model, gs_module, gs_config):
         parent_name, _, attr = name.rpartition(".")
         parent = model.get_submodule(parent_name) if parent_name else model
         old = getattr(parent, attr)
-        new = T5AttentionGS.from_attention(old, model.config, gs_config)
+        is_decoder_module = bool(getattr(old, "is_decoder", False))
+        # Determine whether this module gets MLoRA adapters.
+        if mlora_decoder_only:
+            allow_mlora = is_decoder_module
+        else:
+            allow_mlora = None  # use the global use_mlora config value
+        new = T5AttentionGS.from_attention(old, model.config, gs_config,
+                                           use_mlora=allow_mlora)
         setattr(parent, attr, new)
         installed.append(new)
 

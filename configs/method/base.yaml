@@ -43,9 +43,10 @@ group_signals:
 
   # --- (1) per-crowd MLoRA on Q/K/V; crowd == level-0 user code ---
   use_mlora: True
+  mlora_decoder_only: True   # True: only decoder self-attn gets MLoRA adapters
   num_crowds: 32
-  adapter_rank: 8
-  adapter_alpha: 16.0
+  adapter_rank: 4
+  adapter_alpha: 8.0
 
   # --- (2) extra global (all-layer shared) K/V tokens ---
   use_user_kv: True

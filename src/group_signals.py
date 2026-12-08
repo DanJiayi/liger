@@ -95,8 +95,8 @@ class GroupSignalModule(nn.Module):
 
         # ---- MLoRA --------------------------------------------------------
         self.num_crowds = _as_int(cfg.get("num_crowds"), 32)
-        self.adapter_rank = _as_int(cfg.get("adapter_rank"), 8)
-        self.adapter_alpha = _as_float(cfg.get("adapter_alpha"), 16.0)
+        self.adapter_rank = _as_int(cfg.get("adapter_rank"), 4)
+        self.adapter_alpha = _as_float(cfg.get("adapter_alpha"), 8.0)
 
         # ---- user SID layout ---------------------------------------------
         self.sid_sizes = _as_list(cfg.get("sid_sizes"), DEFAULT_SID_SIZES)
