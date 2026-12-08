@@ -34,6 +34,40 @@ from .load_data import load_data
 from .tiger import TIGER
 
 
+def build_resume_fingerprint(orig_config, method_config, item_embedding, use_csa):
+    """Collect the settings that must match for a `ckpt.pt` to be resumable.
+
+    Resuming a checkpoint produced with different text embeddings, a different
+    semantic-ID vocabulary or a different model layout silently corrupts the run
+    (e.g. NaN retrieval scores), so this fingerprint is stored in `ckpt.pt` and
+    compared on resume.
+    """
+    dataset_config = orig_config["dataset"]
+    # `max_items_per_seq` / `RQ-VAE` live under `dataset` in the Hydra config,
+    # but callers may also pass a flattened config (dataset merged at top
+    # level), so accept both shapes.
+    rqvae_config = dataset_config.get("RQ-VAE") or orig_config.get("RQ-VAE") or {}
+    return {
+        "dataset_name": str(dataset_config.get("name")),
+        "content_model": str(dataset_config.get("content_model")),
+        "embedding_suffix": str(dataset_config.get("embedding_suffix", "")),
+        "embedding_file_model": str(
+            dataset_config.get("embedding_file_model") or ""
+        ),
+        "use_id": str(method_config.get("use_id")),
+        "include_user_id": bool(method_config.get("include_user_id")),
+        "use_csa": bool(use_csa),
+        "n_items": int(item_embedding.shape[0]),
+        "embedding_dim": int(item_embedding.shape[1]),
+        "code_book_size": int(rqvae_config.get("code_book_size", -1)),
+        "max_items_per_seq": int(
+            dataset_config.get(
+                "max_items_per_seq", orig_config.get("max_items_per_seq", -1)
+            )
+        ),
+    }
+
+
 def evaluate_helper(
     model,
     device,
@@ -584,6 +618,7 @@ def train_tiger(
     global_step = 0
     best_epoch = 0
     start_epoch = -1
+    num_evals = 0
     state_path = output_path + "/ckpt.pt"
     best_state_path = output_path + "/results/ckpt_best.pt"
 
@@ -614,10 +649,59 @@ def train_tiger(
             num_training_steps=total_steps,
         )
 
+    # Fingerprint of the settings that must match for the checkpoint to be
+    # resumable (text embeddings, ID vocabulary, model layout, ...).
+    resume_fingerprint = build_resume_fingerprint(
+        orig_config, method_config, item_embedding, use_csa
+    )
+
+    training_state = None
     if os.path.exists(state_path): # and not use_csa:
         training_state = torch.load(
             state_path, map_location=device, weights_only=False
         )  # NOTE: change to cpu if OOM
+        required_keys = {
+            "model_state_dict",
+            "optimizer_state_dict",
+            "train_step",
+            "best_ndcg_10",
+            "global_step",
+            "best_epoch",
+        }
+        missing_keys = required_keys - set(training_state.keys())
+        if missing_keys:
+            print(
+                f"[WARN] Ignoring {state_path}: missing keys "
+                f"{sorted(missing_keys)}; it is not a valid training checkpoint. "
+                f"Training from scratch."
+            )
+            training_state = None
+
+    if training_state is not None:
+        saved_fingerprint = training_state.get("config_fingerprint")
+        if saved_fingerprint is None:
+            print(
+                f"[WARN] {state_path} has no config fingerprint (checkpoint from "
+                f"an older run); resuming without verifying that the embeddings "
+                f"and data config match."
+            )
+        elif saved_fingerprint != resume_fingerprint:
+            diff = {
+                key: (saved_fingerprint.get(key), resume_fingerprint.get(key))
+                for key in resume_fingerprint
+                if saved_fingerprint.get(key) != resume_fingerprint.get(key)
+            }
+            message = (
+                f"Refusing to resume {state_path}: it was created with a "
+                f"different configuration. Mismatched fields "
+                f"(saved, current): {diff}. Rename or delete "
+                f"'{output_path}' to train from scratch, or pass "
+                f"+allow_resume_mismatch=True to resume anyway."
+            )
+            if not orig_config.get("allow_resume_mismatch", False):
+                raise RuntimeError(message)
+            print(f"[WARN] {message}")
+
         state_dict = training_state["model_state_dict"]
         model.load_state_dict(state_dict, strict=True)
         optimizer.load_state_dict(training_state["optimizer_state_dict"])
@@ -674,10 +758,33 @@ def train_tiger(
                 RETRIEVE_KEY=RETRIEVE_KEY,
             )
             logs["train/step"] = global_step
+            num_evals += 1
 
-            if ndcg_at_10 > best_ndcg_10:
-                best_ndcg_10 = ndcg_at_10
-                best_epoch = epoch
+            ndcg_value = (
+                ndcg_at_10.item()
+                if hasattr(ndcg_at_10, "item")
+                else float(ndcg_at_10)
+            )
+            if np.isnan(ndcg_value):
+                print(
+                    f"[WARN] validation NDCG@10 is NaN at epoch {epoch + 1} "
+                    f"(step {global_step}); the checkpoint will not be promoted "
+                    f"to best. Check the eval subsets and input embeddings."
+                )
+
+            is_new_best = ndcg_value > float(best_ndcg_10)
+            # Make sure a "best" checkpoint always exists once evaluation has
+            # run, otherwise the final test stage has no weights to load.
+            if is_new_best or not os.path.exists(best_state_path):
+                if is_new_best:
+                    best_ndcg_10 = ndcg_value
+                    best_epoch = epoch
+                else:
+                    print(
+                        f"[WARN] NDCG@10={ndcg_value:.4f} did not improve on "
+                        f"best={float(best_ndcg_10):.4f}; saving the current "
+                        f"model as the initial {best_state_path} anyway."
+                    )
                 model.cpu()
                 torch.save(model.state_dict(), best_state_path)
                 model.to(device)
@@ -692,6 +799,7 @@ def train_tiger(
                 "best_ndcg_10": best_ndcg_10,
                 "global_step": global_step,
                 "best_epoch": best_epoch,
+                "config_fingerprint": resume_fingerprint,
             }
             if csa_module is not None:
                 training_state["csa_state_dict"] = csa_module.state_dict()
@@ -702,6 +810,26 @@ def train_tiger(
         ) and global_step > trainer_config["warmup_steps"]:
             print("Finish because the patience run out.")
             break
+
+    total_epochs = int(np.ceil(total_steps / len(train_dataloader)))
+    if num_evals == 0:
+        print(
+            f"[WARN] Validation never ran: this run trains {total_epochs} epoch(s) "
+            f"while trainer.eval_frequence={trainer_config['eval_frequence']}. "
+            f"Increase dataset.TIGER.trainer.steps or lower "
+            f"dataset.TIGER.trainer.eval_frequence to get eval metrics."
+        )
+
+    # Guarantee the test stage has weights: if no checkpoint was ever written
+    # (e.g. evaluation never triggered), persist the final in-memory model.
+    if not os.path.exists(best_state_path) and not os.path.exists(state_path):
+        print(
+            f"[WARN] No checkpoint was written to {output_path}; using the "
+            f"final in-memory weights for testing."
+        )
+        model.cpu()
+        torch.save(model.state_dict(), best_state_path)
+        model.to(device)
 
     print("Testing...")
 
@@ -714,7 +842,26 @@ def train_tiger(
         embedding_head_dict=method_config["embedding_head_dict"],
     ).to(device)
 
-    model.load_state_dict(torch.load(best_state_path), strict=True)
+    # Load the best checkpoint for testing. Fall back to the latest checkpoint
+    # (and finally to a clear error) so a missing "best" file cannot happen
+    # silently after a resumed run that never improved on the initial score.
+    if os.path.exists(best_state_path):
+        best_weights = torch.load(best_state_path, map_location=device)
+    elif os.path.exists(state_path):
+        print(
+            f"[WARN] best checkpoint not found at {best_state_path}; "
+            f"falling back to the latest checkpoint {state_path} for testing."
+        )
+        best_weights = torch.load(
+            state_path, map_location=device, weights_only=False
+        )["model_state_dict"]
+    else:
+        raise FileNotFoundError(
+            f"Neither {best_state_path} nor {state_path} exists, cannot run the "
+            f"test stage. Re-run training or check the configured output path."
+        )
+
+    model.load_state_dict(best_weights, strict=True)
 
     logs, _ = evaluate_helper(
         model,
