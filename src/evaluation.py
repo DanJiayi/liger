@@ -15,6 +15,15 @@ from transformers import LogitsProcessor, LogitsProcessorList
 
 
 def model_forward(model, batch, device, n_codebook, method_config, skip_forward=False):
+    # Optional population signals (method.group_signals): compute the per-batch
+    # crowd context once and push it into every attention layer.  Runs outside
+    # the autocast block on purpose, and also when `skip_forward=True` because
+    # the caller then calls `model.generate(**input_kwargs)`, which needs the
+    # same context.  A no-op when the feature is disabled.
+    group_signals = getattr(model, "group_signals", None)
+    if group_signals is not None:
+        group_signals.prepare_batch(batch, device)
+
     if method_config["use_id"] == "sid":
         input_sids = batch["input_sids"].to(device)
         attention_mask_sids = batch["attention_mask_sids"].to(device)

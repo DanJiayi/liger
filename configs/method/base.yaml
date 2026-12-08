@@ -14,3 +14,52 @@ embedding_head_dict:
   use_new_init: False
   embed_target: ground_truth
   embed_proj_type: mlp
+
+# ---------------------------------------------------------------------------
+# Population ("group") signal modelling, ported from SCRec's CSA model.
+#
+# `enable: False` (default) creates nothing, replaces nothing and adds no
+# fingerprint entry, so the run is exactly identical to plain LIGER.
+#
+# Prerequisites when enabling:
+#   1. copy the SCRec artefacts into ID_generation/preprocessing/assets/{dataset}/
+#        user_pca_embeddings_512d.npy
+#        user_group_embeddings_2048x512.npy
+#        codebook-user-sinkhorn.json
+#        id_mapping.json
+#   2. python scripts/align_user_assets.py --dataset {dataset}
+#      -> ID_generation/preprocessing/processed/{dataset}_user_assets/
+#   3. enable here, e.g. method.group_signals.enable=True
+# ---------------------------------------------------------------------------
+group_signals:
+  enable: False
+  # directory holding the *aligned* bundle; empty -> processed/{dataset}_user_assets
+  asset_dir: ""
+  # user representation width / number of group rows (SCRec defaults)
+  d_user: 512
+  n_group: 2048
+  # user Semantic ID layout: 6 digits, balanced RQ-VAE codebook sizes
+  sid_sizes: [32, 64, 128, 128, 256, 256]
+
+  # --- (1) per-crowd MLoRA on Q/K/V; crowd == level-0 user code ---
+  use_mlora: True
+  num_crowds: 32
+  adapter_rank: 8
+  adapter_alpha: 16.0
+
+  # --- (2) extra global (all-layer shared) K/V tokens ---
+  use_user_kv: True
+  use_user_vec_global: True # the raw user representation
+  use_group_vec_global: True # the same-crowd mean representation
+
+  # --- (3) differentiable crowd extraction + gate on the last hidden layer ---
+  use_crowd_cluster: True
+  n_crowd_protos: 128
+  d_crowd: 128
+  crowd_bal_weight: 0.01
+  crowd_orth_weight: 0.1
+  crowd_info_weight: 0.03
+  crowd_bal_ema: 0.99
+  crowd_orth_margin: 0.1
+  crowd_info_tau: 0.2
+  crowd_warmup_steps: 1000

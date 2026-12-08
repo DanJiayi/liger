@@ -29,11 +29,106 @@ from .evaluation import (
     get_target_embed,
     model_forward,
 )
+from .group_signals import GroupSignalModule, _as_bool
 from .load_data import load_data
+from .t5_attention_gs import install_encoder_gate_hook, install_group_signal_attention
 from .tiger import TIGER
 
 
-def build_resume_fingerprint(orig_config, method_config, item_embedding):
+def _plain_dict(value):
+    """Recursively turn an OmegaConf node into plain Python containers."""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return {str(key): _plain_dict(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_dict(val) for val in value]
+    if hasattr(value, "items"):
+        try:
+            return {str(key): _plain_dict(val) for key, val in value.items()}
+        except Exception:
+            return value
+    return value
+
+
+def get_group_signals_config(method_config):
+    raw = method_config.get("group_signals") if hasattr(method_config, "get") else None
+    return _plain_dict(raw)
+
+
+def group_signals_enabled(method_config):
+    return _as_bool(get_group_signals_config(method_config).get("enable", False), False)
+
+
+def resolve_group_asset_dir(gs_config, orig_config, dataset_name):
+    """Directory with the *aligned* user assets (see scripts/align_user_assets.py)."""
+    explicit = str(gs_config.get("asset_dir") or "").strip()
+    if explicit:
+        return explicit
+    dataset_config = orig_config.get("dataset") or {}
+    processed = str(
+        dataset_config.get("processed_data_path")
+        or os.path.join(".", "ID_generation", "preprocessing", "processed")
+    )
+    return os.path.join(processed, f"{dataset_name}_user_assets")
+
+
+def attach_group_signals(model, method_config, model_config, orig_config):
+    """Attach the population module + MLoRA/global-KV attention, if enabled.
+
+    Returns the module (or None).  When the switch is off nothing is created,
+    nothing is replaced and no fingerprint entry is added, so a run is byte-for
+    -byte equivalent to the unmodified LIGER.
+    """
+    gs_config = get_group_signals_config(method_config)
+    if not _as_bool(gs_config.get("enable", False), False):
+        return None
+
+    dataset_name = str((orig_config.get("dataset") or {}).get("name", "dataset"))
+    asset_dir = resolve_group_asset_dir(gs_config, orig_config, dataset_name)
+    inner_dim = int(model_config.num_heads) * int(model_config.d_kv)
+
+    gs_module = GroupSignalModule(
+        gs_config=gs_config,
+        d_model=int(model_config.d_model),
+        inner_dim=inner_dim,
+        asset_dir=asset_dir,
+    )
+    model.group_signals = gs_module
+    install_group_signal_attention(model, gs_module, gs_config)
+    install_encoder_gate_hook(model, gs_module)
+    print(
+        "[GS] extra population parameters: "
+        f"{gs_module.extra_parameter_count()}"
+    )
+    return gs_module
+
+
+def build_tiger_model(
+    model_config,
+    n_semantic_codebook,
+    max_items_per_seq,
+    method_config,
+    orig_config,
+):
+    """Build TIGER and (optionally) wire the population signals into it.
+
+    Both the training model and the test-time model go through this helper so
+    their ``state_dict`` layouts always match.
+    """
+    model = TIGER(
+        config=model_config,
+        n_semantic_codebook=n_semantic_codebook,
+        max_items_per_seq=max_items_per_seq,
+        flag_use_output_embedding=method_config["flag_use_output_embedding"],
+        flag_use_learnable_text_embed=method_config["flag_add_input_embedding"],
+        embedding_head_dict=method_config["embedding_head_dict"],
+    )
+    gs_module = attach_group_signals(model, method_config, model_config, orig_config)
+    return model, gs_module
+
+
+def build_resume_fingerprint(orig_config, method_config, item_embedding, gs_module=None):
     """Collect the settings that must match for a `ckpt.pt` to be resumable.
 
     Resuming a checkpoint produced with different text embeddings, a different
@@ -46,7 +141,7 @@ def build_resume_fingerprint(orig_config, method_config, item_embedding):
     # but callers may also pass a flattened config (dataset merged at top
     # level), so accept both shapes.
     rqvae_config = dataset_config.get("RQ-VAE") or orig_config.get("RQ-VAE") or {}
-    return {
+    fingerprint = {
         "dataset_name": str(dataset_config.get("name")),
         "content_model": str(dataset_config.get("content_model")),
         "embedding_suffix": str(dataset_config.get("embedding_suffix", "")),
@@ -64,6 +159,26 @@ def build_resume_fingerprint(orig_config, method_config, item_embedding):
             )
         ),
     }
+
+    # Only present when the population signals are on: a checkpoint trained
+    # with them must not be resumed by a run without them (and vice versa),
+    # while disabled runs keep the historical fingerprint untouched.
+    if gs_module is not None:
+        fingerprint["group_signals"] = {
+            "n_users": int(gs_module.n_users),
+            "d_user": int(gs_module.d_user),
+            "n_group": int(gs_module.n_group),
+            "n_sid": int(gs_module.n_sid),
+            "sid_sizes": [int(size) for size in gs_module.sid_sizes],
+            "use_mlora": bool(gs_module.use_mlora),
+            "use_user_kv": bool(gs_module.use_user_kv),
+            "use_crowd_cluster": bool(gs_module.use_crowd_cluster),
+            "num_crowds": int(gs_module.num_crowds),
+            "adapter_rank": int(gs_module.adapter_rank),
+            "n_crowd_protos": int(gs_module.n_crowd_protos),
+            "d_crowd": int(gs_module.d_crowd),
+        }
+    return fingerprint
 
 
 def evaluate_helper(
@@ -251,6 +366,8 @@ def train_epoch(
     model.train()
     all_ids = np.arange(item2sid.shape[0]) + 1
     unseen_ids = np.setdiff1d(all_ids, seen_ids)
+    group_signals = getattr(model, "group_signals", None)
+    group_loss_value = None
 
     # for batch in train_dataloader:
     for batch in progress_bar:
@@ -287,6 +404,14 @@ def train_epoch(
             embedding_loss = F.cross_entropy(logits, logits_label)
         loss += embedding_loss * method_config["embedding_loss_weight"]
 
+        # Optional population objectives (crowd balance / orthogonality /
+        # InfoNCE), ramped in over `crowd_warmup_steps`.
+        if group_signals is not None:
+            group_loss = group_signals.training_loss()
+            if group_loss is not None:
+                loss = loss + group_loss
+                group_loss_value = group_loss.detach()
+
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         grad_norm = clip_grad_norm_(model.parameters(), 1.0)
@@ -311,6 +436,12 @@ def train_epoch(
     }
     logs["train/sid_loss"] = hard_loss
     logs["train/embedding_loss"] = embedding_loss
+    if group_loss_value is not None:
+        logs["train/group_loss"] = group_loss_value
+    if group_signals is not None:
+        for stat_name, stat_value in getattr(group_signals, "last_stats", {}).items():
+            if stat_value is not None:
+                logs[f"train/{stat_name}"] = stat_value
 
     writer.log(logs)
 
@@ -432,14 +563,14 @@ def train_tiger(
     os.makedirs(f"{output_path}/results", exist_ok=True)
 
     # Initialize the model with the custom configuration
-    model = TIGER(
-        config=model_config,
-        n_semantic_codebook=n_semantic_codebook,
-        max_items_per_seq=max_items_per_seq,
-        flag_use_output_embedding=method_config["flag_use_output_embedding"],
-        flag_use_learnable_text_embed=method_config["flag_add_input_embedding"],
-        embedding_head_dict=method_config["embedding_head_dict"],
-    ).to(device)
+    model, gs_module = build_tiger_model(
+        model_config,
+        n_semantic_codebook,
+        max_items_per_seq,
+        method_config,
+        orig_config,
+    )
+    model = model.to(device)
 
     total_steps = trainer_config["steps"]
     batch_size = trainer_config["batch_size"]
@@ -535,7 +666,7 @@ def train_tiger(
     # Fingerprint of the settings that must match for the checkpoint to be
     # resumable (text embeddings, ID vocabulary, model layout, ...).
     resume_fingerprint = build_resume_fingerprint(
-        orig_config, method_config, item_embedding
+        orig_config, method_config, item_embedding, gs_module=gs_module
     )
 
     training_state = None
@@ -710,14 +841,14 @@ def train_tiger(
 
     print("Testing...")
 
-    model = TIGER(
-        config=model_config,
-        n_semantic_codebook=n_semantic_codebook,
-        max_items_per_seq=max_items_per_seq,
-        flag_use_output_embedding=method_config["flag_use_output_embedding"],
-        flag_use_learnable_text_embed=method_config["flag_add_input_embedding"],
-        embedding_head_dict=method_config["embedding_head_dict"],
-    ).to(device)
+    model, _ = build_tiger_model(
+        model_config,
+        n_semantic_codebook,
+        max_items_per_seq,
+        method_config,
+        orig_config,
+    )
+    model = model.to(device)
 
     # Load the best checkpoint for testing. Fall back to the latest checkpoint
     # (and finally to a clear error) so a missing "best" file cannot happen

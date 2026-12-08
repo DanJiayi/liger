@@ -786,4 +786,14 @@ def preprocessing_each_dataset(config, dataset_name):
     with open(id2item_file, "w") as out:
         out.write(json_str)
 
+    # 保存 id2user: 用户索引(1-based, 与 {dataset}.txt 行序一致的 str) -> 原始 reviewerID。
+    # 人群信号建模 (method.group_signals) 需要把 liger 的用户行号对齐回
+    # SCRec 产出的用户表征 / 用户 SID / 人群均值，reviewerID 是两侧唯一的公共键。
+    id2user_file = os.path.join(
+        processed_data_path, f"{dataset_name}_id2user.json"
+    )
+    json_str = json.dumps(datamaps["id2user"])
+    with open(id2user_file, "w") as out:
+        out.write(json_str)
+
     return data_file, id2meta_file, item2attributes_file

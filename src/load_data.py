@@ -173,6 +173,10 @@ def load_data_helper(
             "labels_ids": [],
             "input_embeddings": [],
             "label_embeddings": [],
+            # 0-based row index of this user inside the LIGER user table
+            # (i.e. the line order of {dataset}.txt).  Consumed only by
+            # method.group_signals; harmless (and unused) otherwise.
+            "user_idx": [],
         }
         if not id_only:
             total_user_dict[key]["input_sids"] = []
@@ -234,6 +238,7 @@ def load_data_helper(
             total_user_dict[this_key]["label_embeddings"].append(
                 labels_embeddings.cpu()
             )
+            total_user_dict[this_key]["user_idx"].append(i)
 
     for key in total_user_dict.keys():
         for sub_key in total_user_dict[key].keys():
