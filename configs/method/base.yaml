@@ -41,9 +41,12 @@ group_signals:
   # user Semantic ID layout: 6 digits, balanced RQ-VAE codebook sizes
   sid_sizes: [32, 64, 128, 128, 256, 256]
 
-  # --- (1) per-crowd MLoRA on Q/K/V; crowd == level-0 user code ---
+  # --- (1) per-crowd MLoRA on Q/V (K excluded, matching SCRec default) ---
   use_mlora: True
-  mlora_decoder_only: True   # True: only decoder self-attn gets MLoRA adapters
+  mlora_decoder_only: True      # True: only decoder self-attn gets MLoRA adapters
+  mlora_last_layer_only: False  # True: only the very last decoder layer
+  mlora_num_layers: 2           # trailing decoder layers that get adapters (when mlora_last_layer_only=False)
+  mlora_targets: "qv"           # which projections: "qv" / "qkv" / "q" / "v" etc.
   num_crowds: 32
   adapter_rank: 4
   adapter_alpha: 8.0

@@ -75,21 +75,29 @@ class T5AttentionGS(T5Attention):
         # effective scale alpha / rank, exactly as in MLoRA/SCRec
         self.adapter_scale = self.adapter_alpha / float(max(self.adapter_rank, 1))
 
-        if self.use_mlora:
-            r = self.adapter_rank
-            # A ~ N(0, 0.01); B = 0  =>  delta == 0 at init (strict no-op start)
-            self.lora_q_A = nn.Parameter(
-                torch.randn(self.num_crowds, self.d_model, r) * 0.01
+        # Which projections carry an adapter.  SCRec uses Q+V only (K stays
+        # crowd-independent), which is the default (mlora_targets="qv").
+        targets = str(cfg.get("mlora_targets") or "qv").lower()
+        self.lora_on_q = self.use_mlora and ("q" in targets)
+        self.lora_on_k = self.use_mlora and ("k" in targets)
+        self.lora_on_v = self.use_mlora and ("v" in targets)
+
+        if self.use_mlora and not (self.lora_on_q or self.lora_on_k or self.lora_on_v):
+            raise ValueError(
+                f"group_signals.mlora_targets={targets!r} selects no projection"
             )
-            self.lora_q_B = nn.Parameter(torch.zeros(self.num_crowds, r, self.inner_dim))
-            self.lora_k_A = nn.Parameter(
-                torch.randn(self.num_crowds, self.d_model, r) * 0.01
-            )
-            self.lora_k_B = nn.Parameter(torch.zeros(self.num_crowds, r, self.inner_dim))
-            self.lora_v_A = nn.Parameter(
-                torch.randn(self.num_crowds, self.d_model, r) * 0.01
-            )
-            self.lora_v_B = nn.Parameter(torch.zeros(self.num_crowds, r, self.inner_dim))
+
+        r = self.adapter_rank
+        # A ~ N(0, 0.01); B = 0  =>  delta == 0 at init (strict no-op start)
+        for _name, _enabled in (("q", self.lora_on_q),
+                                ("k", self.lora_on_k),
+                                ("v", self.lora_on_v)):
+            if not _enabled:
+                continue
+            setattr(self, f"lora_{_name}_A",
+                    nn.Parameter(torch.randn(self.num_crowds, self.d_model, r) * 0.01))
+            setattr(self, f"lora_{_name}_B",
+                    nn.Parameter(torch.zeros(self.num_crowds, r, self.inner_dim)))
 
         # runtime context; plain attributes (never registered as submodules)
         self._gs_crowd = None
@@ -133,19 +141,20 @@ class T5AttentionGS(T5Attention):
 
     def _q(self, x, crowd):
         out = self.q(x)
-        if self.use_mlora and crowd is not None:
+        if self.lora_on_q and crowd is not None:
             out = out + self._lora_delta(x, self.lora_q_A, self.lora_q_B, crowd)
         return out
 
     def _k(self, x, crowd):
+        # K has no adapter by default (SCRec style): stays crowd-independent.
         out = self.k(x)
-        if self.use_mlora and crowd is not None:
+        if self.lora_on_k and crowd is not None:
             out = out + self._lora_delta(x, self.lora_k_A, self.lora_k_B, crowd)
         return out
 
     def _v(self, x, crowd):
         out = self.v(x)
-        if self.use_mlora and crowd is not None:
+        if self.lora_on_v and crowd is not None:
             out = out + self._lora_delta(x, self.lora_v_A, self.lora_v_B, crowd)
         return out
 
@@ -404,6 +413,12 @@ class T5AttentionGS(T5Attention):
         return new
 
 
+import re as _re
+
+# `T5Stack` names decoder blocks `decoder.block.{i}.layer.0.SelfAttention`
+_BLOCK_IDX_RE = _re.compile(r"block\.(\d+)\.")
+
+
 def install_group_signal_attention(model, gs_module, gs_config):
     """Swap every self-attention ``T5Attention`` for a ``T5AttentionGS``.
 
@@ -411,21 +426,24 @@ def install_group_signal_attention(model, gs_module, gs_config):
     on the CPU and the whole module is moved afterwards.  The replacement keeps
     the module path (and therefore every ``state_dict`` key prefix) intact.
 
-    Cross-attention modules (``EncDecAttention``) are left untouched: they
-    never carry population signals, and replacing them would add dead
-    parameters without changing a single number.
+    Cross-attention modules (``EncDecAttention``) are left untouched.
 
-    When ``group_signals.mlora_decoder_only=True`` (the new default) the LoRA
-    adapters are created only for decoder self-attention modules; encoder
-    self-attention modules are still replaced (for the global K/V path) but
-    keep ``use_mlora=False``.
+    Layer selection (``mlora_decoder_only=True`` default):
+    - Only decoder self-attention modules get MLoRA adapters.
+    - ``mlora_last_layer_only=True``  -> only the final decoder block.
+    - ``mlora_last_layer_only=False`` -> last ``mlora_num_layers`` decoder blocks.
+    - Encoder modules are still *replaced* (for the global K/V path) but keep
+      ``use_mlora=False``.
     """
-    # Whether MLoRA adapters are limited to the decoder.
-    mlora_decoder_only = _as_bool(
-        (dict(gs_config) if gs_config is not None else {}).get("mlora_decoder_only", False)
+    cfg = dict(gs_config) if gs_config is not None else {}
+    mlora_decoder_only = _as_bool(cfg.get("mlora_decoder_only", True))
+    last_layer_only = _as_bool(cfg.get("mlora_last_layer_only", False))
+    num_layers = (
+        1 if last_layer_only else max(1, _as_int(cfg.get("mlora_num_layers"), 2))
     )
 
-    targets = []
+    # ---- pass 1: collect self-attention modules with block indices ----------
+    entries = []  # (name, is_decoder, block_idx)
     for name, module in model.named_modules():
         if not isinstance(module, T5Attention) or isinstance(module, T5AttentionGS):
             continue
@@ -433,21 +451,33 @@ def install_group_signal_attention(model, gs_module, gs_config):
             continue
         if name.split(".")[-1] == "EncDecAttention":
             continue
-        targets.append(name)
+        match = _BLOCK_IDX_RE.search(name)
+        entries.append((
+            name,
+            bool(getattr(module, "is_decoder", False)),
+            int(match.group(1)) if match else -1,
+        ))
 
+    # ---- determine which block indices are eligible for MLoRA ---------------
+    dec_blocks = sorted({b for _, is_dec, b in entries if is_dec})
+    enc_blocks = sorted({b for _, is_dec, b in entries if not is_dec})
+    eligible_dec = set(dec_blocks[-num_layers:]) if dec_blocks else set()
+    eligible_enc = set(enc_blocks[-num_layers:]) if enc_blocks else set()
+
+    # ---- pass 2: install ----------------------------------------------------
     installed = []
-    for name in targets:
+    for name, is_dec, block_idx in entries:
+        if mlora_decoder_only:
+            allow_mlora = is_dec and (block_idx in eligible_dec)
+        else:
+            eligible = eligible_dec if is_dec else eligible_enc
+            allow_mlora = block_idx in eligible
         parent_name, _, attr = name.rpartition(".")
         parent = model.get_submodule(parent_name) if parent_name else model
         old = getattr(parent, attr)
-        is_decoder_module = bool(getattr(old, "is_decoder", False))
-        # Determine whether this module gets MLoRA adapters.
-        if mlora_decoder_only:
-            allow_mlora = is_decoder_module
-        else:
-            allow_mlora = None  # use the global use_mlora config value
-        new = T5AttentionGS.from_attention(old, model.config, gs_config,
-                                           use_mlora=allow_mlora)
+        new = T5AttentionGS.from_attention(
+            old, model.config, gs_config, use_mlora=allow_mlora
+        )
         setattr(parent, attr, new)
         installed.append(new)
 

@@ -97,6 +97,15 @@ class GroupSignalModule(nn.Module):
         self.num_crowds = _as_int(cfg.get("num_crowds"), 32)
         self.adapter_rank = _as_int(cfg.get("adapter_rank"), 4)
         self.adapter_alpha = _as_float(cfg.get("adapter_alpha"), 8.0)
+        # MLoRA placement / target config (mirrored here for checkpoint fingerprint)
+        self.mlora_decoder_only = _as_bool(cfg.get("mlora_decoder_only", True))
+        self.mlora_last_layer_only = _as_bool(cfg.get("mlora_last_layer_only", False))
+        self.mlora_num_layers = (
+            1
+            if self.mlora_last_layer_only
+            else max(1, _as_int(cfg.get("mlora_num_layers"), 2))
+        )
+        self.mlora_targets = str(cfg.get("mlora_targets") or "qv").lower()
 
         # ---- user SID layout ---------------------------------------------
         self.sid_sizes = _as_list(cfg.get("sid_sizes"), DEFAULT_SID_SIZES)

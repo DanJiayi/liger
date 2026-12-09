@@ -132,6 +132,10 @@ def _gs_config(asset_dir, **overrides):
         "n_group": N_GROUP,
         "sid_sizes": list(SID_SIZES),
         "use_mlora": True,
+        "mlora_decoder_only": True,
+        "mlora_last_layer_only": False,
+        "mlora_num_layers": 2,
+        "mlora_targets": "qv",
         "num_crowds": 32,
         "adapter_rank": 4,
         "adapter_alpha": 8.0,
@@ -212,6 +216,12 @@ def main():
     gs.prepare_batch(batch, torch.device("cpu"))
 
     _check(gs.last_gate is not None, "crowd gate computed")
+    # -- layer-selection: last 2 decoder layers get MLoRA; encoder layers do not --
+    all_gs_attn = [m for m in on.modules() if isinstance(m, T5AttentionGS)]
+    dec_mlora  = [m for m in all_gs_attn if m.is_decoder and m.lora_on_q]
+    enc_mlora  = [m for m in all_gs_attn if not m.is_decoder and m.lora_on_q]
+    _check(len(enc_mlora) == 0, "encoder self-attn has no MLoRA (mlora_decoder_only=True)")
+    _check(len(dec_mlora) == 2, f"last 2 decoder layers have MLoRA (got {len(dec_mlora)})")
     _check(
         torch.equal(gs.last_gate, torch.ones_like(gs.last_gate)),
         "gate is exactly 1.0 at init (2*sigmoid(zero-init))",
@@ -227,13 +237,28 @@ def main():
         "global K/V shapes match",
     )
 
-    attn = next(m for m in on.modules() if isinstance(m, T5AttentionGS))
+    # pick the first attention module that actually has MLoRA adapters
+    attn = next(
+        (m for m in on.modules() if isinstance(m, T5AttentionGS) and m.lora_on_q),
+        None,
+    )
+    assert attn is not None, "no T5AttentionGS with MLoRA found — check layer selection"
     x = torch.randn(4, 6, on.config.d_model)
     crowd = gs.last_crowd
     delta = attn._lora_delta(x, attn.lora_q_A, attn.lora_q_B, crowd)
     _check(
         torch.equal(delta, torch.zeros_like(delta)),
         "MLoRA delta is exactly 0 at init (B == 0)",
+    )
+    # K must NOT have an adapter (mlora_targets=qv)
+    _check(
+        not attn.lora_on_k and not hasattr(attn, "lora_k_A"),
+        "K projection has no MLoRA adapter (mlora_targets=qv)",
+    )
+    # V must have an adapter
+    _check(
+        attn.lora_on_v and hasattr(attn, "lora_v_A"),
+        "V projection has MLoRA adapter",
     )
 
     out = on(**_model_inputs(batch))
@@ -252,6 +277,11 @@ def main():
         attn.lora_q_B.grad is not None
         and attn.lora_q_B.grad.abs().sum().item() > 0,
         "lora_q_B receives a gradient",
+    )
+    _check(
+        attn.lora_v_B.grad is not None
+        and attn.lora_v_B.grad.abs().sum().item() > 0,
+        "lora_v_B receives a gradient",
     )
     _check("crowd_bal" in gs.last_stats, "entropy-balance statistic reported")
 

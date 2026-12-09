@@ -175,6 +175,10 @@ def build_resume_fingerprint(orig_config, method_config, item_embedding, gs_modu
             "use_crowd_cluster": bool(gs_module.use_crowd_cluster),
             "num_crowds": int(gs_module.num_crowds),
             "adapter_rank": int(gs_module.adapter_rank),
+            "mlora_decoder_only": bool(gs_module.mlora_decoder_only),
+            "mlora_last_layer_only": bool(gs_module.mlora_last_layer_only),
+            "mlora_num_layers": int(gs_module.mlora_num_layers),
+            "mlora_targets": str(gs_module.mlora_targets),
             "n_crowd_protos": int(gs_module.n_crowd_protos),
             "d_crowd": int(gs_module.d_crowd),
         }
